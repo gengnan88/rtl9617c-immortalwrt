@@ -1,0 +1,13 @@
+{
+	"admin/network/prplmesh": {
+		"title": "prplMesh",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "prplmesh/prplmesh"
+		},
+		"depends": {
+			"acl": [ "luci-app-prplmesh" ]
+		}
+	}
+}
