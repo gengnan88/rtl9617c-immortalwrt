@@ -351,3 +351,5 @@ jobs:
           files: release-assets/*
           append_body: true
           generate_release_notes: false
+
+# workflow registration refresh
