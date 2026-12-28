@@ -36,6 +36,11 @@ on:
         required: false
         default: false
         type: boolean
+      sync_upstream:
+        description: '编译前自动合并上游 Quens/rtl9617c-immortalwrt master（默认开启）'
+        required: false
+        default: true
+        type: boolean
   release:
     types: [published]
 
@@ -129,7 +134,34 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+
+      - name: Sync upstream source
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_upstream }}
+        shell: bash
+        env:
+          UPSTREAM_REPO: Quens/rtl9617c-immortalwrt
+          UPSTREAM_BRANCH: master
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          BEFORE="$(git rev-parse --short HEAD)"
+          UPSTREAM_SHA="$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")"
+          echo "本地基线: ${BEFORE}"
+          echo "上游最新: ${UPSTREAM_SHA} (${UPSTREAM_REPO}/${UPSTREAM_BRANCH})"
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "已包含上游最新代码，无需同步"
+          else
+            if ! git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+              echo "::error::合并上游代码发生冲突，请手动解决后再编译"
+              git diff --name-only --diff-filter=U || true
+              exit 1
+            fi
+            echo "已自动合并上游: $(git log -1 --oneline)"
+          fi
 
       - name: Free disk space
         run: |
