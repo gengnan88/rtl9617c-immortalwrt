@@ -253,15 +253,16 @@ jobs:
           echo "argon version=$ARGON_VERSION commit=$ARGON_COMMIT"
           echo "ARGON_COMMIT=$ARGON_COMMIT" >> "$GITHUB_ENV"
 
-      - name: Verify Lucky 2.27.2 standard packages
+      - name: Verify Lucky 3.8.1 XiaoJV packages
         shell: bash
         run: |
           set -euo pipefail
           test -f package/lucky/Makefile
           test -f package/luci-app-lucky/Makefile
           test -f package/luci-i18n-lucky-zh-cn/Makefile
-          grep -q '^PKG_VERSION:=2.27.2$' package/lucky/Makefile
-          grep -q '^PKG_SOURCE_URL:=https://release.66666.host/v2.27.2/ipk/lucky/aarch64_cortex-a53/$' package/lucky/Makefile
+          grep -q '^PKG_VERSION:=3.8.1$' package/lucky/Makefile
+          grep -q '^PKG_SOURCE_URL:=https://release.66666.host/v3.8.1/ipk/xiaojv/aarch64_cortex-a53/$' package/lucky/Makefile
+          grep -q '^PKG_HASH:=731af1b927390af960be74e0a9e0e5c7820b0014babc9f1ee6ad4f61ff19d780$' package/lucky/Makefile
           grep -q '^PKG_VERSION:=3.0.0$' package/luci-app-lucky/Makefile
           grep -q '^PKG_RELEASE:=31$' package/luci-app-lucky/Makefile
           grep -q '^PKG_VERSION:=3.0.0$' package/luci-i18n-lucky-zh-cn/Makefile
@@ -309,10 +310,6 @@ jobs:
             echo 'CONFIG_PACKAGE_luci-app-ledoff=y'
             # Hardware status card (package/luci-app-rtl9617c-hardware in this repository).
             echo 'CONFIG_PACKAGE_luci-app-rtl9617c-hardware=y'
-            # prplMesh EasyMesh controller/agent + LuCI (julyworlds/openwrt-feed).
-            echo 'CONFIG_PACKAGE_prplmesh=y'
-            echo 'CONFIG_PACKAGE_luci-app-prplmesh=y'
-            echo 'CONFIG_PACKAGE_luci-i18n-prplmesh-zh-cn=y'
             # OAF / OpenAppFilter (应用过滤).
             echo 'CONFIG_PACKAGE_kmod-oaf=y'
             echo 'CONFIG_PACKAGE_appfilter=y'
@@ -324,7 +321,7 @@ jobs:
             echo 'CONFIG_PACKAGE_kmod-tun=y'
             echo 'CONFIG_PACKAGE_kmod-wireguard=y'
             echo 'CONFIG_PACKAGE_htop=y'
-            # Lucky 2.27.2 standard (official old build) + LuCI app + Chinese translation.
+            # Lucky 3.8.1 XiaoJV + LuCI app + Chinese translation.
             echo 'CONFIG_PACKAGE_lucky=y'
             echo 'CONFIG_PACKAGE_luci-app-lucky=y'
             echo 'CONFIG_PACKAGE_luci-i18n-lucky-zh-cn=y'
@@ -346,9 +343,11 @@ jobs:
             printf '%s\n' "$EXTRA_CONFIG"
           } > .config
           make defconfig
-          echo '=== prplmesh config after defconfig ==='
-          grep -i 'prplmesh' .config || true
-          find package/feeds/custom/luci-app-prplmesh -maxdepth 3 -type f -o -type l 2>/dev/null | sort | head -40 || true
+          # Mesh must be absent from this firmware: KVR handles roaming instead.
+          if grep -qE '^CONFIG_PACKAGE_(prplmesh|prplmesh-agent|luci-app-prplmesh)=y$' .config; then
+            echo '::error::prplMesh was unexpectedly selected' >&2
+            exit 1
+          fi
           grep -q "^CONFIG_TARGET_taurus_generic_DEVICE_${PROFILE}=y$" .config \
             || { echo "::error::profile $PROFILE was dropped by defconfig" >&2; exit 1; }
           for sym in CONFIG_LUCI_LANG_zh_Hans CONFIG_PACKAGE_luci-i18n-base-zh-cn \
@@ -363,8 +362,6 @@ jobs:
                      CONFIG_PACKAGE_luci-app-rtl9617c-multiwan \
                      CONFIG_PACKAGE_luci-i18n-rtl9617c-multiwan-zh-cn \
                      CONFIG_PACKAGE_luci-app-ledoff CONFIG_PACKAGE_luci-app-rtl9617c-hardware \
-                     CONFIG_PACKAGE_prplmesh CONFIG_PACKAGE_luci-app-prplmesh \
-                     CONFIG_PACKAGE_luci-i18n-prplmesh-zh-cn \
                      CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn \
                      CONFIG_PACKAGE_kmod-oaf CONFIG_PACKAGE_appfilter CONFIG_PACKAGE_luci-app-appfilter \
                      CONFIG_PACKAGE_kmod-nft-tproxy CONFIG_PACKAGE_kmod-nft-socket \
@@ -394,9 +391,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          # The cached dl/ directory may contain the old Wanji ipk with the same
-          # filename; remove it so the standard Lucky 2.27.2 package is downloaded.
-          rm -f dl/lucky_2.27.2-1_aarch64_cortex-a53.ipk
+          # Drop cached Lucky 3.8.1 standard ipk (same filename as XiaoJV) so
+          # the XiaoJV build is used.
+          rm -f dl/lucky_2.27.2-1_aarch64_cortex-a53.ipk dl/lucky_3.8.1-1_aarch64_cortex-a53.ipk
           JOBS=$(nproc)
           [ "$JOBS" -gt 8 ] && JOBS=8
           echo "building $PROFILE with -j$JOBS"

@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
-# Official Lucky (standard) package from https://release.66666.host/v2.27.2/
+# Official Lucky 3.8.1 XiaoJV (smallest build, same config format as 3.8.1)
 PKG_NAME:=lucky
-PKG_VERSION:=2.27.2
+PKG_VERSION:=3.8.1
 PKG_RELEASE:=1
-PKG_SOURCE:=lucky_2.27.2-1_aarch64_cortex-a53.ipk
-PKG_SOURCE_URL:=https://release.66666.host/v2.27.2/ipk/lucky/aarch64_cortex-a53/
-PKG_HASH:=dca23a98d01bb5ee2b743763360e0d41d450bdd78b4d31b0626ee09e9b34696d
+PKG_SOURCE:=lucky_3.8.1-1_aarch64_cortex-a53.ipk
+PKG_SOURCE_URL:=https://release.66666.host/v3.8.1/ipk/xiaojv/aarch64_cortex-a53/
+PKG_HASH:=731af1b927390af960be74e0a9e0e5c7820b0014babc9f1ee6ad4f61ff19d780
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
