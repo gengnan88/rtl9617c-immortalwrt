@@ -1,0 +1,266 @@
+name: Build PT1570 Lite (PON + PPPoE + KVR + OAF + Lucky)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pt1570-lite
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build PT1570 Lite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      FORCE_UNSAFE_CONFIGURE: 1
+      PROFILE: youhua_pt1570_r10_4ge
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          PKGS="asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang clang-18 cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
+            lld lld-18 llvm llvm-18 ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd"
+          sudo apt-get update -yqq $APT_OPTS
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_OPTS $PKGS
+          clang-18 --version
+          ld.lld-18 --version
+
+      - name: Install Rust target for PON OMCI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            # shellcheck disable=SC1091
+            source "$HOME/.cargo/env"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-linux-musl
+          rustup target list --installed
+          cargo --version
+
+      - name: Restore download / ccache cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache
+            dl
+          key: rtl9617c-lite-dl-ccache-${{ github.sha }}
+          restore-keys: |
+            rtl9617c-lite-dl-ccache-
+            rtl9617c-dl-ccache-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          test -f package/lucky/Makefile
+          test -f package/luci-app-lucky/Makefile
+          test -f package/luci-i18n-lucky-zh-cn/Makefile
+
+      - name: Replace Argon theme with upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGON_DIR=feeds/luci/themes/luci-theme-argon
+          rm -rf "$ARGON_DIR"
+          git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git "$ARGON_DIR"
+          ARGON_COMMIT=$(git -C "$ARGON_DIR" rev-parse --short HEAD)
+          ARGON_VERSION=$(grep -m1 '^PKG_VERSION:=' "$ARGON_DIR/Makefile" | cut -d= -f2)
+          git -C "$ARGON_DIR" --no-pager log -1 --format='argon %h  %ci  %s'
+          echo "argon version=$ARGON_VERSION commit=$ARGON_COMMIT"
+
+      - name: Verify Lucky 3.8.1 standard package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f package/lucky/Makefile
+          test -f package/luci-app-lucky/Makefile
+          test -f package/luci-i18n-lucky-zh-cn/Makefile
+          grep -q '^PKG_VERSION:=3.8.1$' package/lucky/Makefile
+          grep -q '^PKG_SOURCE_URL:=https://release.66666.host/v3.8.1/ipk/lucky/aarch64_cortex-a53/$' package/lucky/Makefile
+          grep -q '^PKG_HASH:=fafcdba04e7fa8a2754ab168fb4ddaa08042066c95fad75143c5be912bdeb75e$' package/lucky/Makefile
+          grep -q '^PKG_VERSION:=3.0.0$' package/luci-app-lucky/Makefile
+          grep -q '^PKG_RELEASE:=31$' package/luci-app-lucky/Makefile
+          grep -q '^PKG_VERSION:=3.0.0$' package/luci-i18n-lucky-zh-cn/Makefile
+          grep -q '^PKG_RELEASE:=31$' package/luci-i18n-lucky-zh-cn/Makefile
+          grep -m1 '^PKG_SOURCE_URL:=' package/lucky/Makefile
+          grep -m1 '^PKG_HASH:=' package/lucky/Makefile
+          rm -f dl/lucky_3.8.1-1_aarch64_cortex-a53.ipk
+          echo 'lucky 3.8.1 standard package verified'
+
+      - name: Configure firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'CONFIG_EOF' > .config
+          CONFIG_TARGET_taurus=y
+          CONFIG_TARGET_taurus_generic=y
+          CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP=y
+          CONFIG_CCACHE=y
+          CONFIG_BUILD_LOG=y
+
+          # LuCI + Chinese + Argon theme
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+          CONFIG_PACKAGE_zoneinfo-asia=y
+
+          # Optical PON / ONU management
+          CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
+          CONFIG_PACKAGE_luci-i18n-rtl9617c-pon-zh-cn=y
+
+          # PPPoE dial-up and LuCI protocol support
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_ppp=y
+          CONFIG_PACKAGE_ppp-mod-pppoe=y
+          CONFIG_PACKAGE_luci-proto-ipv6=y
+
+          # Wi-Fi K/V/R roaming (full wpad includes 802.11k/v/r)
+          CONFIG_PACKAGE_wpad-mbedtls=y
+
+          # Application filter (OAF)
+          CONFIG_PACKAGE_kmod-oaf=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_luci-app-appfilter=y
+          CONFIG_PACKAGE_luci-i18n-appfilter-zh-cn=y
+
+          # Lucky 3.8.1 standard build (lucky.daji config directory)
+          CONFIG_PACKAGE_lucky=y
+          CONFIG_PACKAGE_luci-app-lucky=y
+          CONFIG_PACKAGE_luci-i18n-lucky-zh-cn=y
+          CONFIG_PACKAGE_libuci-lua=y
+          CONFIG_EOF
+          make defconfig
+
+          grep -q '^CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y$' .config \
+            || { echo '::error::PT1570 profile missing after defconfig' >&2; exit 1; }
+
+          for sym in CONFIG_LUCI_LANG_zh_Hans \
+                     CONFIG_PACKAGE_luci-theme-argon \
+                     CONFIG_PACKAGE_luci-app-rtl9617c-pon \
+                     CONFIG_PACKAGE_luci-i18n-rtl9617c-pon-zh-cn \
+                     CONFIG_PACKAGE_luci-proto-ppp \
+                     CONFIG_PACKAGE_ppp-mod-pppoe \
+                     CONFIG_PACKAGE_wpad-mbedtls \
+                     CONFIG_PACKAGE_kmod-oaf \
+                     CONFIG_PACKAGE_appfilter \
+                     CONFIG_PACKAGE_luci-app-appfilter \
+                     CONFIG_PACKAGE_lucky \
+                     CONFIG_PACKAGE_luci-app-lucky \
+                     CONFIG_PACKAGE_luci-i18n-lucky-zh-cn; do
+            grep -q "^${sym}=y$" .config || {
+              echo "::error::$sym was dropped by defconfig" >&2; exit 1;
+            }
+          done
+
+          # Removed from the lite build (must not be enabled).
+          for bad in CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2 \
+                     CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2_WITH_DPI \
+                     CONFIG_PACKAGE_kmod-rtl9617c-dpi \
+                     CONFIG_PACKAGE_luci-app-rtl9617c-pe \
+                     CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 \
+                     CONFIG_PACKAGE_luci-app-rtl9617c-multiwan \
+                     CONFIG_PACKAGE_frpc CONFIG_PACKAGE_frps \
+                     CONFIG_PACKAGE_ddns-scripts \
+                     CONFIG_PACKAGE_kmod-wireguard \
+                     CONFIG_PACKAGE_prplmesh CONFIG_PACKAGE_luci-app-prplmesh; do
+            if grep -q "^${bad}=y$" .config; then
+              echo "::error::$bad must not be enabled in lite build" >&2; exit 1;
+            fi
+          done
+
+          cp .config ../config-youhua_pt1570_r10_4ge-lite.txt
+          echo '=== selected config ==='
+          grep -E '^CONFIG_TARGET_taurus|^CONFIG_PACKAGE_(luci|luci-theme-argon|luci-app-rtl9617c-pon|luci-proto-ppp|ppp|ppp-mod-pppoe|wpad-mbedtls|kmod-oaf|appfilter|luci-app-appfilter|lucky|luci-app-lucky|luci-i18n-lucky-zh-cn)=y$' .config
+
+      - name: Download
+        run: make -j"$(nproc)" download
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          rm -f dl/lucky_3.8.1-1_aarch64_cortex-a53.ipk
+          JOBS=$(nproc)
+          [ "$JOBS" -gt 8 ] && JOBS=8
+          echo "building $PROFILE with -j$JOBS"
+          if make -j"$JOBS" V=s 2>&1 | tee "build-${PROFILE}.log"; then
+            echo "build succeeded"
+          else
+            echo "::group::build failed - last 150 lines"
+            tail -n 150 "build-${PROFILE}.log"
+            echo "::endgroup::"
+            exit 1
+          fi
+
+      - name: Collect images
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=bin/targets/taurus/generic
+          mkdir -p artifacts
+          while IFS= read -r f; do
+            cp "$f" "artifacts/$(basename "$f")"
+          done < <(find "$BIN" -maxdepth 1 -type f \
+            \( -name '*sysupgrade.itb' -o -name '*initramfs-recovery.itb' -o -name '*-recovery.itb' \
+            \) -print | sort -u)
+          ls artifacts/*sysupgrade.itb >/dev/null 2>&1 \
+            || { echo '::error::no sysupgrade.itb produced' >&2; exit 1; }
+          cp config-youhua_pt1570_r10_4ge-lite.txt artifacts/config.txt 2>/dev/null || true
+          (cd artifacts && sha256sum *.itb > SHA256SUMS.txt)
+          echo '=== artifacts ==='
+          ls -lh artifacts
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-pt1570-lite
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build info artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info-pt1570-lite
+          path: |
+            config-youhua_pt1570_r10_4ge-lite.txt
+            build-youhua_pt1570_r10_4ge.log
+          if-no-files-found: ignore
+          retention-days: 14

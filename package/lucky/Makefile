@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
-# Official Lucky 3.8.1 XiaoJV (smallest build, same config format as 3.8.1)
+# Official Lucky 3.8.1 standard build (default lucky.daji config layout)
 PKG_NAME:=lucky
 PKG_VERSION:=3.8.1
 PKG_RELEASE:=1
 PKG_SOURCE:=lucky_3.8.1-1_aarch64_cortex-a53.ipk
-PKG_SOURCE_URL:=https://release.66666.host/v3.8.1/ipk/xiaojv/aarch64_cortex-a53/
-PKG_HASH:=731af1b927390af960be74e0a9e0e5c7820b0014babc9f1ee6ad4f61ff19d780
+PKG_SOURCE_URL:=https://release.66666.host/v3.8.1/ipk/lucky/aarch64_cortex-a53/
+PKG_HASH:=fafcdba04e7fa8a2754ab168fb4ddaa08042066c95fad75143c5be912bdeb75e
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
