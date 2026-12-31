@@ -1,0 +1,244 @@
+name: Build mini-frps packages (APK + IPK)
+
+# Standalone package builder for mini-frps (aarch64_cortex-a53) and
+# luci-app-mini-frps (all). Produces:
+#   - .apk for apk-based firmware (ImmortalWrt master / 24.10+)
+#   - .ipk for opkg/ipk-based firmware (older OpenWrt / ImmortalWrt)
+# Target architecture matches PT1570-R10 (aarch64_cortex-a53).
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish to (leave empty for mini-frps-<timestamp>)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Publish / update the GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mini-frps-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build mini-frps APK + IPK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      FORCE_UNSAFE_CONFIGURE: 1
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          PKGS="asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler flex gawk gettext \
+            git gperf help2man intltool libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev lld llvm ninja-build \
+            patch pkgconf python3 python3-docutils python3-pip python3-ply \
+            python3-pyelftools re2c rsync scons swig texinfo unzip wget xxd \
+            zlib1g-dev zstd"
+          sudo apt-get update -yqq $APT_OPTS
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_OPTS $PKGS
+
+      - name: Install feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          test -f package/mini-frps/Makefile
+          test -f package/luci-app-mini-frps/Makefile
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="mini-frps-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+          else
+            tag="mini-frps-latest"
+          fi
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release tag: $tag"
+
+      # ---------- APK build (CONFIG_USE_APK=y) ----------
+      - name: Configure (apk)
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo 'CONFIG_TARGET_taurus=y'
+            echo 'CONFIG_TARGET_taurus_generic=y'
+            echo 'CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y'
+            echo 'CONFIG_PACKAGE_mini-frps=y'
+            echo 'CONFIG_PACKAGE_luci-app-mini-frps=y'
+            echo 'CONFIG_USE_APK=y'
+            echo '# CONFIG_SIGN_EACH_PACKAGE is not set'
+          } > .config
+          make defconfig
+          grep -q '^CONFIG_PACKAGE_mini-frps=y$' .config || { echo "::error::mini-frps dropped by defconfig" >&2; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-mini-frps=y$' .config || { echo "::error::luci-app-mini-frps dropped by defconfig" >&2; exit 1; }
+          grep -q '^CONFIG_USE_APK=y$' .config || { echo "::error::CONFIG_USE_APK not enabled" >&2; exit 1; }
+
+      - name: Prepare toolchain and download sources
+        shell: bash
+        run: |
+          set -o pipefail
+          JOBS=$(nproc); [ "$JOBS" -gt 8 ] && JOBS=8
+          if ! make -j"$JOBS" prepare 2>&1 | tee prepare.log; then
+            tail -n 120 prepare.log; exit 1
+          fi
+          if ! make -j"$JOBS" download 2>&1 | tee download.log; then
+            tail -n 120 download.log; exit 1
+          fi
+
+      - name: Build APK
+        shell: bash
+        run: |
+          set -o pipefail
+          JOBS=$(nproc); [ "$JOBS" -gt 8 ] && JOBS=8
+          if ! make -j"$JOBS" V=s package/mini-frps/compile package/luci-app-mini-frps/compile 2>&1 | tee build-apk.log; then
+            echo "::group::build failure detail (last 300 lines)"
+            tail -n 300 build-apk.log
+            echo "::endgroup::"
+            exit 1
+          fi
+          mkdir -p artifacts
+          n=0
+          while IFS= read -r f; do
+            cp "$f" "artifacts/$(basename "$f")"; n=$((n+1))
+          done < <(find bin/packages -type f \( -name 'mini-frps-*.apk' -o -name 'luci-app-mini-frps-*.apk' \) | sort -u)
+          [ "$n" -ge 2 ] || { echo "::error::expected at least 2 .apk files, got $n" >&2; exit 1; }
+          echo "APK artifacts:"; ls -lh artifacts/*.apk
+
+      # ---------- IPK build (CONFIG_USE_APK disabled) ----------
+      - name: Configure (ipk) and rebuild
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            echo 'CONFIG_TARGET_taurus=y'
+            echo 'CONFIG_TARGET_taurus_generic=y'
+            echo 'CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y'
+            echo 'CONFIG_PACKAGE_mini-frps=y'
+            echo 'CONFIG_PACKAGE_luci-app-mini-frps=y'
+            echo '# CONFIG_USE_APK is not set'
+          } > .config
+          make defconfig
+          grep -q '^# CONFIG_USE_APK is not set$' .config || { echo "::error::CONFIG_USE_APK still enabled" >&2; exit 1; }
+          make package/mini-frps/clean package/luci-app-mini-frps/clean
+          JOBS=$(nproc); [ "$JOBS" -gt 8 ] && JOBS=8
+          if ! make -j"$JOBS" V=s package/mini-frps/compile package/luci-app-mini-frps/compile 2>&1 | tee build-ipk.log; then
+            echo "::group::build failure detail (last 300 lines)"
+            tail -n 300 build-ipk.log
+            echo "::endgroup::"
+            exit 1
+          fi
+          n=0
+          while IFS= read -r f; do
+            cp "$f" "artifacts/$(basename "$f")"; n=$((n+1))
+          done < <(find bin/packages -type f \( -name 'mini-frps_*.ipk' -o -name 'luci-app-mini-frps_*.ipk' \) | sort -u)
+          [ "$n" -ge 2 ] || { echo "::error::expected at least 2 .ipk files, got $n" >&2; exit 1; }
+          echo "IPK artifacts:"; ls -lh artifacts/*.ipk
+
+      - name: Generate README and checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum *.apk *.ipk > SHA256SUMS.txt
+          cat > README-install.txt <<EOF
+          mini-frps + luci-app-mini-frps - standalone packages
+          ====================================================
+          Target: PT1570-R10 (aarch64_cortex-a53) / LuCI app is arch-independent (all).
+
+          Install on apk-based firmware (ImmortalWrt master / 24.10+):
+              apk add --allow-untrusted /tmp/mini-frps-*.apk /tmp/luci-app-mini-frps-*.apk
+
+          Install on opkg/ipk-based firmware (older OpenWrt / ImmortalWrt):
+              opkg install /tmp/mini-frps_*.ipk /tmp/luci-app-mini-frps_*.ipk
+
+          After install:
+              rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+              /etc/init.d/rpcd restart
+
+          Configure at: LuCI -> Services -> mini-frps 服务端
+          Config file:  /etc/config/mini-frps (enabled / bind_port / token)
+          Enable:  uci set mini-frps.main.enabled=1 && uci commit mini-frps && /etc/init.d/mini-frps restart
+
+          Note: packages are unsigned for cross-device use, hence --allow-untrusted.
+          Verify with SHA256SUMS.txt.
+          Release: $RELEASE_TAG
+          https://github.com/$REPO/releases/tag/$RELEASE_TAG
+          EOF
+          ls -lh
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mini-frps-packages
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Publish release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mini-frps-packages
+          path: release-assets
+
+      - name: Publish / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          files: release-assets/*
+          append_body: true
+          generate_release_notes: false
+          body: |
+            ## mini-frps + luci-app-mini-frps 独立安装包（apk + ipk）
+            - mini-frps：aarch64_cortex-a53；luci-app-mini-frps：架构无关 (all)。
+            - apk 固件：`apk add --allow-untrusted /tmp/mini-frps-*.apk /tmp/luci-app-mini-frps-*.apk`
+            - ipk 固件：`opkg install /tmp/mini-frps_*.ipk /tmp/luci-app-mini-frps_*.ipk`
+            - 安装后 `rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache && /etc/init.d/rpcd restart`
+            - 配置在 LuCI → 服务 → mini-frps 服务端。

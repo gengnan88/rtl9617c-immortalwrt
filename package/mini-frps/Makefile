@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 # mini-frps: 自研极简 C 版 frp 服务端（TCP + token 鉴权，AES-256-GCM 控制通道，
 # 兼容 mini-frpc / frp 0.72 wire protocol v2）。源码随仓库自带，无需下载。
 PKG_NAME:=mini-frps
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
