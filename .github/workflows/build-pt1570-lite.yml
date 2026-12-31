@@ -117,6 +117,19 @@ jobs:
           rm -f dl/lucky_3.8.1-1_aarch64_cortex-a53.ipk
           echo 'lucky 3.8.1 standard package verified'
 
+      - name: Update frp server to 0.73.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          FRP_MK=feeds/packages/net/frp/Makefile
+          test -f "$FRP_MK"
+          sed -i -E 's/^PKG_VERSION:=.*/PKG_VERSION:=0.73.0/; s/^PKG_HASH:=.*/PKG_HASH:=3ddbe2aadc56d43004a5ac140829731648e14de2fb7e443a00b3e6b3a69060fd/' "$FRP_MK"
+          grep -q '^PKG_VERSION:=0.73.0$' "$FRP_MK"
+          grep -q '^PKG_HASH:=3ddbe2aadc56d43004a5ac140829731648e14de2fb7e443a00b3e6b3a69060fd$' "$FRP_MK"
+          rm -f dl/frp_*.tar.gz
+          grep -E '^PKG_VERSION|^PKG_HASH|^PKG_SOURCE_URL' "$FRP_MK" | head -5
+          echo 'frp 0.73.0 verified'
+
       - name: Configure firmware
         shell: bash
         run: |
@@ -162,6 +175,11 @@ jobs:
           CONFIG_PACKAGE_luci-app-lucky=y
           CONFIG_PACKAGE_luci-i18n-lucky-zh-cn=y
           CONFIG_PACKAGE_libuci-lua=y
+
+          # FRP server (frps 0.73.0) for ONT
+          CONFIG_PACKAGE_frps=y
+          CONFIG_PACKAGE_luci-app-frps=y
+          CONFIG_PACKAGE_luci-i18n-frps-zh-cn=y
           CONFIG_EOF
           make defconfig
 
@@ -180,7 +198,10 @@ jobs:
                      CONFIG_PACKAGE_luci-app-appfilter \
                      CONFIG_PACKAGE_lucky \
                      CONFIG_PACKAGE_luci-app-lucky \
-                     CONFIG_PACKAGE_luci-i18n-lucky-zh-cn; do
+                     CONFIG_PACKAGE_luci-i18n-lucky-zh-cn \
+                     CONFIG_PACKAGE_frps \
+                     CONFIG_PACKAGE_luci-app-frps \
+                     CONFIG_PACKAGE_luci-i18n-frps-zh-cn; do
             grep -q "^${sym}=y$" .config || {
               echo "::error::$sym was dropped by defconfig" >&2; exit 1;
             }
@@ -193,7 +214,7 @@ jobs:
                      CONFIG_PACKAGE_luci-app-rtl9617c-pe \
                      CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 \
                      CONFIG_PACKAGE_luci-app-rtl9617c-multiwan \
-                     CONFIG_PACKAGE_frpc CONFIG_PACKAGE_frps \
+                     CONFIG_PACKAGE_frpc \
                      CONFIG_PACKAGE_ddns-scripts \
                      CONFIG_PACKAGE_kmod-wireguard \
                      CONFIG_PACKAGE_prplmesh CONFIG_PACKAGE_luci-app-prplmesh; do
@@ -202,9 +223,9 @@ jobs:
             fi
           done
 
-          cp .config ../config-youhua_pt1570_r10_4ge-lite.txt
+          cp .config config-youhua_pt1570_r10_4ge-lite.txt
           echo '=== selected config ==='
-          grep -E '^CONFIG_TARGET_taurus|^CONFIG_PACKAGE_(luci|luci-theme-argon|luci-app-rtl9617c-pon|luci-proto-ppp|ppp|ppp-mod-pppoe|wpad-mbedtls|kmod-oaf|appfilter|luci-app-appfilter|lucky|luci-app-lucky|luci-i18n-lucky-zh-cn)=y$' .config
+          grep -E '^CONFIG_TARGET_taurus|^CONFIG_PACKAGE_(luci|luci-theme-argon|luci-app-rtl9617c-pon|luci-proto-ppp|ppp|ppp-mod-pppoe|wpad-mbedtls|kmod-oaf|appfilter|luci-app-appfilter|lucky|luci-app-lucky|luci-i18n-lucky-zh-cn|frps|luci-app-frps|luci-i18n-frps-zh-cn)=y$' .config
 
       - name: Download
         run: make -j"$(nproc)" download
@@ -249,7 +270,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-pt1570-lite
+          name: firmware-pt1570-lite-frps
           path: artifacts/*
           if-no-files-found: error
           retention-days: 30
@@ -258,7 +279,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-info-pt1570-lite
+          name: build-info-pt1570-lite-frps
           path: |
             config-youhua_pt1570_r10_4ge-lite.txt
             build-youhua_pt1570_r10_4ge.log
