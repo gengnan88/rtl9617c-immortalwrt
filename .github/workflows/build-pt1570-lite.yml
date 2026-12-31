@@ -130,6 +130,18 @@ jobs:
           grep -E '^PKG_VERSION|^PKG_HASH|^PKG_SOURCE_URL' "$FRP_MK" | head -5
           echo 'frp 0.73.0 verified'
 
+      - name: Verify mini-frps source package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f package/mini-frps/Makefile
+          test -f package/mini-frps/src/mini-frps.c
+          test -f package/mini-frps/src/frp_crypto.h
+          test -f package/mini-frps/files/mini-frps.init
+          test -f package/mini-frps/files/mini-frps.config
+          grep -q '^PKG_NAME:=mini-frps$' package/mini-frps/Makefile
+          grep -q 'BuildPackage,mini-frps' package/mini-frps/Makefile
+
       - name: Configure firmware
         shell: bash
         run: |
@@ -180,6 +192,9 @@ jobs:
           CONFIG_PACKAGE_frps=y
           CONFIG_PACKAGE_luci-app-frps=y
           CONFIG_PACKAGE_luci-i18n-frps-zh-cn=y
+
+          # mini-frps: self-built tiny C frp server (frp wire v2, compatible with mini-frpc)
+          CONFIG_PACKAGE_mini-frps=y
           CONFIG_EOF
           make defconfig
 
@@ -201,7 +216,8 @@ jobs:
                      CONFIG_PACKAGE_luci-i18n-lucky-zh-cn \
                      CONFIG_PACKAGE_frps \
                      CONFIG_PACKAGE_luci-app-frps \
-                     CONFIG_PACKAGE_luci-i18n-frps-zh-cn; do
+                     CONFIG_PACKAGE_luci-i18n-frps-zh-cn \
+                     CONFIG_PACKAGE_mini-frps; do
             grep -q "^${sym}=y$" .config || {
               echo "::error::$sym was dropped by defconfig" >&2; exit 1;
             }
@@ -225,7 +241,7 @@ jobs:
 
           cp .config config-youhua_pt1570_r10_4ge-lite.txt
           echo '=== selected config ==='
-          grep -E '^CONFIG_TARGET_taurus|^CONFIG_PACKAGE_(luci|luci-theme-argon|luci-app-rtl9617c-pon|luci-proto-ppp|ppp|ppp-mod-pppoe|wpad-mbedtls|kmod-oaf|appfilter|luci-app-appfilter|lucky|luci-app-lucky|luci-i18n-lucky-zh-cn|frps|luci-app-frps|luci-i18n-frps-zh-cn)=y$' .config
+          grep -E '^CONFIG_TARGET_taurus|^CONFIG_PACKAGE_(luci|luci-theme-argon|luci-app-rtl9617c-pon|luci-proto-ppp|ppp|ppp-mod-pppoe|wpad-mbedtls|kmod-oaf|appfilter|luci-app-appfilter|lucky|luci-app-lucky|luci-i18n-lucky-zh-cn|frps|luci-app-frps|luci-i18n-frps-zh-cn|mini-frps)=y$' .config
 
       - name: Download
         run: make -j"$(nproc)" download
