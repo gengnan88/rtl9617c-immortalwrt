@@ -63,6 +63,7 @@
 #define MT_PING 11
 #define MT_PONG 12
 
+#define MF_VERSION "0.1.0"
 #define MAX_BODY 2048
 #define AEAD_MAX 2048
 #define MAX_CONTROLS 8
@@ -95,6 +96,8 @@ struct Proxy {
     int remote_port;
     int listen_fd;
     Control *owner;
+    time_t reg_time;
+    unsigned long long total_conns;
 };
 
 struct Control {
@@ -102,6 +105,8 @@ struct Control {
     int fd;
     Link link;
     char run_id[64];
+    char peer[64];
+    time_t login_time;
     Proxy *proxies[MAX_PROXIES];
     int nproxies;
     Pending *phead, *ptail;
@@ -111,6 +116,10 @@ struct Control {
 typedef struct {
     int used;
     int a, b; /* a = external, b = work */
+    Proxy *proxy;
+    char peer[64];
+    time_t start;
+    unsigned long long a2b, b2a; /* 外部->隧道(入站) / 隧道->外部(出站) 字节数 */
     unsigned char ab[BUF_SIZE]; int off_ab, len_ab;
     unsigned char ba[BUF_SIZE]; int off_ba, len_ba;
     int eof_a, eof_b, shut_a, shut_b;
@@ -123,6 +132,15 @@ static int bind_fd = -1;
 static int bind_port = 7000;
 static char token[128] = "112233";
 static volatile sig_atomic_t g_stop = 0;
+static time_t g_start = 0;
+static unsigned long long g_total_conns = 0;
+static unsigned long long g_bytes_in = 0;
+static unsigned long long g_bytes_out = 0;
+#ifdef _WIN32
+static char status_file[256] = "mini-frps.status";
+#else
+static char status_file[256] = "/tmp/mini-frps.status";
+#endif
 
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -505,6 +523,94 @@ static void json_escape(const char *s, char *out, int n) {
     out[j] = 0;
 }
 
+static void peer_str(int fd, char *out, size_t n) {
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof(sa);
+    char ip[64] = "";
+    out[0] = 0;
+    if (getpeername(fd, (struct sockaddr *)&sa, &sl) == 0 &&
+        inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof(ip)))
+        snprintf(out, n, "%s:%u", ip, (unsigned)ntohs(sa.sin_port));
+}
+
+/* 写运行状态 JSON 供 LuCI 状态页读取: /tmp/mini-frps.status */
+static void status_write(void) {
+    FILE *f;
+    time_t now = time(NULL);
+    int i, first, nclients = 0, nproxies = 0, nrelays = 0, npending = 0;
+
+    if (!status_file[0]) return;
+    f = fopen(status_file, "w");
+    if (!f) return;
+
+    for (i = 0; i < MAX_CONTROLS; i++)
+        if (controls[i].used) {
+            Pending *p;
+            nclients++;
+            for (p = controls[i].phead; p; p = p->next) npending++;
+        }
+    for (i = 0; i < MAX_PROXIES; i++) if (proxies[i].used) nproxies++;
+    for (i = 0; i < MAX_RELAYS; i++) if (relays[i].used) nrelays++;
+
+    fprintf(f, "{\n");
+    fprintf(f, "  \"version\": \"%s\",\n", MF_VERSION);
+    fprintf(f, "  \"pid\": %ld,\n", (long)getpid());
+    fprintf(f, "  \"bind_port\": %d,\n", bind_port);
+    fprintf(f, "  \"started_at\": %lld,\n", (long long)g_start);
+    fprintf(f, "  \"uptime\": %lld,\n", (long long)(g_start ? now - g_start : 0));
+
+    fprintf(f, "  \"clients\": [");
+    first = 1;
+    for (i = 0; i < MAX_CONTROLS; i++) {
+        char esc[160], pesc[160];
+        if (!controls[i].used || !controls[i].run_id[0]) continue;
+        json_escape(controls[i].run_id, esc, sizeof(esc));
+        json_escape(controls[i].peer, pesc, sizeof(pesc));
+        fprintf(f, "%s\n    {\"run_id\": \"%s\", \"peer\": \"%s\", \"connected_at\": %lld, \"proxies\": %d}",
+                first ? "" : ",", esc, pesc, (long long)controls[i].login_time,
+                controls[i].nproxies);
+        first = 0;
+    }
+    fprintf(f, "%s,\n", first ? "]" : "\n  ]");
+
+    fprintf(f, "  \"proxies\": [");
+    first = 1;
+    for (i = 0; i < MAX_PROXIES; i++) {
+        char esc[160], resc[160];
+        int j, active = 0;
+        if (!proxies[i].used) continue;
+        for (j = 0; j < MAX_RELAYS; j++)
+            if (relays[j].used && relays[j].proxy == &proxies[i]) active++;
+        json_escape(proxies[i].name, esc, sizeof(esc));
+        json_escape(proxies[i].owner ? proxies[i].owner->run_id : "", resc, sizeof(resc));
+        fprintf(f, "%s\n    {\"name\": \"%s\", \"remote_port\": %d, \"run_id\": \"%s\", \"registered_at\": %lld, \"active_connections\": %d, \"total_connections\": %llu}",
+                first ? "" : ",", esc, proxies[i].remote_port, resc,
+                (long long)proxies[i].reg_time, active, proxies[i].total_conns);
+        first = 0;
+    }
+    fprintf(f, "%s,\n", first ? "]" : "\n  ]");
+
+    fprintf(f, "  \"connections\": [");
+    first = 1;
+    for (i = 0; i < MAX_RELAYS; i++) {
+        char esc[160], pesc[160];
+        Relay *r = &relays[i];
+        if (!r->used) continue;
+        json_escape(r->proxy ? r->proxy->name : "", esc, sizeof(esc));
+        json_escape(r->peer, pesc, sizeof(pesc));
+        fprintf(f, "%s\n    {\"proxy\": \"%s\", \"peer\": \"%s\", \"started_at\": %lld, \"duration\": %lld, \"bytes_in\": %llu, \"bytes_out\": %llu}",
+                first ? "" : ",", esc, pesc, (long long)r->start,
+                (long long)(now - r->start), r->a2b, r->b2a);
+        first = 0;
+    }
+    fprintf(f, "%s,\n", first ? "]" : "\n  ]");
+
+    fprintf(f, "  \"summary\": {\"clients\": %d, \"proxies\": %d, \"active_connections\": %d, \"pending\": %d, \"total_connections\": %llu, \"bytes_in\": %llu, \"bytes_out\": %llu}\n",
+            nclients, nproxies, nrelays, npending, g_total_conns, g_bytes_in, g_bytes_out);
+    fprintf(f, "}\n");
+    fclose(f);
+}
+
 /* ---------- helpers ---------- */
 static Control *find_control_by_runid(const char *rid) {
     int i;
@@ -558,6 +664,7 @@ static void cleanup_control(Control *c) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     logmsg("control disconnected");
+    status_write();
 }
 
 static void free_relay(Relay *r, const char *why) {
@@ -567,9 +674,10 @@ static void free_relay(Relay *r, const char *why) {
     memset(r, 0, sizeof(*r));
     r->a = r->b = -1;
     if (why) logmsg("relay closed: %s", why);
+    status_write();
 }
 
-static int add_relay(int a, int b) {
+static int add_relay(int a, int b, Proxy *px) {
     Relay *r = alloc_relay();
     if (!r) {
         logmsg("too many relays");
@@ -579,8 +687,12 @@ static int add_relay(int a, int b) {
     r->used = 1;
     r->a = a;
     r->b = b;
+    r->proxy = px;
+    r->start = time(NULL);
+    peer_str(a, r->peer, sizeof(r->peer));
     set_nonblock(a);
     set_nonblock(b);
+    status_write();
     return 0;
 }
 
@@ -746,9 +858,12 @@ static void handle_control_handshake(int cfd, Link *raw, const char *ch, int ch_
     c->link.blen = c->link.boff = 0;
     c->link.enc = 1;
     snprintf(c->run_id, sizeof(c->run_id), "%s", run_id);
+    c->login_time = time(NULL);
+    peer_str(cfd, c->peer, sizeof(c->peer));
     (void)err;
     (void)tmp;
     logmsg("client login ok, run_id=%s", c->run_id);
+    status_write();
 }
 
 static void handle_work_handshake(int cfd, const unsigned char *payload, int n) {
@@ -810,7 +925,7 @@ static void handle_work_handshake(int cfd, const unsigned char *payload, int n) 
         return;
     }
     logmsg("work conn ready for [%s]", p->proxy->name);
-    if (add_relay(p->fd, cfd) < 0) {
+    if (add_relay(p->fd, cfd, p->proxy) < 0) {
         close(p->fd);
         close(cfd);
     }
@@ -921,6 +1036,7 @@ static void handle_new_proxy(Control *c, const char *body) {
     px->remote_port = port;
     px->listen_fd = fd;
     px->owner = c;
+    px->reg_time = time(NULL);
     c->proxies[c->nproxies++] = px;
     json_escape(name, esc, sizeof(esc));
     snprintf(resp, sizeof(resp),
@@ -930,6 +1046,7 @@ static void handle_new_proxy(Control *c, const char *body) {
         return;
     }
     logmsg("proxy [%s] registered on remote port %d", px->name, port);
+    status_write();
 }
 
 static void handle_control_readable(Control *c) {
@@ -999,8 +1116,11 @@ static void accept_proxy_conn(Proxy *px) {
     for (;;) {
         int cfd = accept(px->listen_fd, NULL, NULL);
         if (cfd < 0) break;
+        px->total_conns++;
+        g_total_conns++;
         if (px->owner && px->owner->used) add_pending(px->owner, px, cfd);
         else close(cfd);
+        status_write();
     }
 }
 
@@ -1019,6 +1139,8 @@ static void parse_config(const char *path) {
             if (v > 0 && v < 65536) bind_port = v;
         } else if (!strcmp(line, "token")) {
             snprintf(token, sizeof(token), "%s", p);
+        } else if (!strcmp(line, "status_file")) {
+            snprintf(status_file, sizeof(status_file), "%s", p);
         }
     }
     fclose(f);
@@ -1035,8 +1157,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) bind_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc)
             snprintf(token, sizeof(token), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc)
+            snprintf(status_file, sizeof(status_file), "%s", argv[++i]);
         else if (!strcmp(argv[i], "-h")) {
-            fprintf(stderr, "usage: %s [-c /etc/frp/frps-mini.conf] [-p 7000] [-t token]\n",
+            fprintf(stderr, "usage: %s [-c /etc/frp/frps-mini.conf] [-p 7000] [-t token] [-s status.json]\n",
                     argv[0]);
             return 0;
         }
@@ -1078,12 +1202,18 @@ int main(int argc, char **argv) {
     for (i = 0; i < MAX_CONTROLS; i++) controls[i].fd = -1;
     for (i = 0; i < MAX_PROXIES; i++) proxies[i].listen_fd = -1;
     for (i = 0; i < MAX_RELAYS; i++) relays[i].a = relays[i].b = -1;
+    g_start = time(NULL);
     logmsg("mini-frps listening on 0.0.0.0:%d", bind_port);
+    status_write();
 
+    {
+    time_t last_status = 0, last_status_write = 0;
     while (!g_stop) {
         fd_set rfds, wfds;
+        struct timeval tv;
         int maxfd = bind_fd;
         int rv;
+        time_t now;
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
         FD_SET(bind_fd, &rfds);
@@ -1122,12 +1252,23 @@ int main(int argc, char **argv) {
                 if (r->a > maxfd) maxfd = r->a;
             }
         }
-        rv = select(maxfd + 1, &rfds, &wfds, NULL, NULL);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        rv = select(maxfd + 1, &rfds, &wfds, NULL, &tv);
         if (rv < 0) {
             if (SOCK_EINTR()) continue;
             logmsg("select error: %s", sock_strerror());
             break;
         }
+        now = time(NULL);
+        if (now != last_status) {
+            last_status = now;
+            if (now - last_status_write >= 2) {
+                last_status_write = now;
+                status_write();
+            }
+        }
+        if (rv == 0) continue;
         if (FD_ISSET(bind_fd, &rfds)) setup_accept(bind_fd, 1);
         for (i = 0; i < MAX_PROXIES; i++) {
             if (proxies[i].used && proxies[i].listen_fd >= 0 &&
@@ -1146,7 +1287,7 @@ int main(int argc, char **argv) {
             if (!r->eof_a && FD_ISSET(r->a, &rfds)) {
                 ssize_t n = recv(r->a, r->ab + r->len_ab,
                                  (size_t)((int)sizeof(r->ab) - r->len_ab), 0);
-                if (n > 0) r->len_ab += (int)n;
+                if (n > 0) { r->len_ab += (int)n; r->a2b += (unsigned long long)n; g_bytes_in += (unsigned long long)n; }
                 else if (n == 0) r->eof_a = 1;
                 else if (!SOCK_EAGAIN() && !SOCK_EINTR()) {
                     free_relay(r, "external read error");
@@ -1156,7 +1297,7 @@ int main(int argc, char **argv) {
             if (!r->eof_b && FD_ISSET(r->b, &rfds)) {
                 ssize_t n = recv(r->b, r->ba + r->len_ba,
                                  (size_t)((int)sizeof(r->ba) - r->len_ba), 0);
-                if (n > 0) r->len_ba += (int)n;
+                if (n > 0) { r->len_ba += (int)n; r->b2a += (unsigned long long)n; g_bytes_out += (unsigned long long)n; }
                 else if (n == 0) r->eof_b = 1;
                 else if (!SOCK_EAGAIN() && !SOCK_EINTR()) {
                     free_relay(r, "work read error");
@@ -1191,8 +1332,10 @@ int main(int argc, char **argv) {
             }
         }
     }
+    }
     for (i = 0; i < MAX_CONTROLS; i++)
         if (controls[i].used) cleanup_control(&controls[i]);
     if (bind_fd >= 0) close(bind_fd);
+    if (status_file[0]) remove(status_file);
     return 0;
 }

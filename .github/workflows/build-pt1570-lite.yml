@@ -147,6 +147,9 @@ jobs:
           test -f package/luci-app-mini-frps/root/usr/share/rpcd/acl.d/luci-app-mini-frps.json
           grep -q 'LUCI_DEPENDS:=+luci-base +mini-frps' package/luci-app-mini-frps/Makefile
           grep -q 'procd_add_reload_trigger "mini-frps"' package/mini-frps/files/mini-frps.init
+          grep -q 'status_write' package/mini-frps/src/mini-frps.c
+          grep -q '/tmp/mini-frps.status' package/luci-app-mini-frps/htdocs/luci-static/resources/view/mini-frps/mini-frps.js
+          grep -q '/tmp/mini-frps.status' package/luci-app-mini-frps/root/usr/share/rpcd/acl.d/luci-app-mini-frps.json
 
       - name: Configure firmware
         shell: bash

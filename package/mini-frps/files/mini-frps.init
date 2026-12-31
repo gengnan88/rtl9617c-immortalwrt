@@ -27,6 +27,10 @@ start_service() {
 	procd_close_instance
 }
 
+stop_service() {
+	rm -f /tmp/mini-frps.status
+}
+
 reload_service() {
 	stop
 	start

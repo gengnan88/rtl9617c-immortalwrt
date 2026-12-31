@@ -1,8 +1,11 @@
 {
 	"luci-app-mini-frps": {
-		"description": "Grant access to mini-frps configuration",
+		"description": "Grant access to mini-frps configuration and status",
 		"read": {
-			"uci": [ "mini-frps" ]
+			"uci": [ "mini-frps" ],
+			"file": {
+				"/tmp/mini-frps.status": [ "read" ]
+			}
 		},
 		"write": {
 			"uci": [ "mini-frps" ]
