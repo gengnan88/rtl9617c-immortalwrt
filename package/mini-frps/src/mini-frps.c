@@ -46,6 +46,17 @@
 #  define SOCK_EAGAIN() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 #include "frp_crypto.h"
+#ifdef USE_MBEDTLS
+/* frp v1 兼容层（Lucky / 官方 frpc 0.70 默认 TLS+yamux）用的 TLS 库 */
+#include <mbedtls/ssl.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/error.h>
+#endif
 
 #define V2_MAGIC "\x46\x52\x50\x00\x02\x0d\x0a"
 #define V2_MAGIC_LEN 7
@@ -63,13 +74,29 @@
 #define MT_PING 11
 #define MT_PONG 12
 
-#define MF_VERSION "0.1.0"
+#define MF_VERSION "0.3.0"
 #define MAX_BODY 2048
 #define AEAD_MAX 2048
 #define MAX_CONTROLS 8
 #define MAX_PROXIES 32
 #define MAX_RELAYS 32
 #define BUF_SIZE 8192
+
+/* frp v1（Lucky / 官方 frpc 0.70 默认配置：v1 + yamux + TLS）相关常量 */
+#define YM_MAX_SESS 4
+#define YM_MAX_STREAMS 12
+#define YM_DATA 0
+#define YM_WINDOW 1
+#define YM_PING 2
+#define YM_GOAWAY 3
+#define YM_SYN 1
+#define YM_ACK 2
+#define YM_FIN 4
+#define YM_RST 8
+#define YM_INIT_WIN 262144
+#define YM_MAX_FRAME (768 * 1024)
+#define YM_RX_MAX (700 * 1024)
+#define YM_TX_MAX (300 * 1024)
 
 typedef struct {
     int fd, v2, enc;
@@ -83,6 +110,7 @@ typedef struct {
 
 typedef struct Control Control;
 typedef struct Proxy Proxy;
+typedef struct YMSession YMSession;
 
 typedef struct Pending {
     int fd;
@@ -96,6 +124,7 @@ struct Proxy {
     int remote_port;
     int listen_fd;
     Control *owner;
+    YMSession *ym; /* v1（Lucky/官方 frpc）会话；与 owner 二选一 */
     time_t reg_time;
     unsigned long long total_conns;
 };
@@ -125,9 +154,64 @@ typedef struct {
     int eof_a, eof_b, shut_a, shut_b;
 } Relay;
 
+/* ---- frp v1 会话：一条 TCP/TLS 连接 = 一个 yamux 会话，内含多条流 ---- */
+typedef struct {
+    int used;
+    uint32_t id;
+    int role;                    /* 0=待首条消息 1=控制流(Login) 2=工作流(NewWorkConn) */
+    int fin_recv, fin_sent, rst, shut_wr;
+    int close_after_flush;
+    unsigned char *rx; int rxoff, rxlen, rxcap;
+    unsigned char *tx; int txoff, txlen, txcap;
+    long long send_win;
+    int ext_fd, ext_eof;
+    Proxy *proxy;
+    time_t start;
+    unsigned long long bytes_in, bytes_out;
+    char peer[64];
+    /* 控制流登录完成后的传统加密（AES-128-CFB，IV 随流首发 16 字节） */
+    int c_on, c_rd_ok, c_wr_ok, ivlen;
+    unsigned char ivbuf[16];
+    CFB128 c_rd, c_wr;
+} YMStream;
+
+struct YMSession {
+    int used;
+    int fd;
+    int tls;
+#ifdef USE_MBEDTLS
+    mbedtls_ssl_context ssl;
+    int ssl_ok;
+#endif
+    unsigned char pre[16];
+    int preoff, prelen;
+    YMStream st[YM_MAX_STREAMS];
+    char run_id[64];
+    char peer[64];
+    time_t login_time;
+    unsigned char v1_key[16];
+    Proxy *proxies[MAX_PROXIES];
+    int nproxies;
+    Pending *phead, *ptail;
+    int req_inflight;
+};
+
 static Control controls[MAX_CONTROLS];
 static Proxy proxies[MAX_PROXIES];
 static Relay relays[MAX_RELAYS];
+static YMSession yms[YM_MAX_SESS];
+static char tls_cert_file[256] = "";
+static char tls_key_file[256] = "";
+
+/* frp_v1.h 中实现，供本文件前部调用 */
+static void ym_init(void);
+static void ym_service_all(void);
+static void ym_fill_fds(fd_set *rfds, fd_set *wfds, int *maxfd);
+static void ym_shutdown_all(void);
+static void ym_session_start(int fd, int tls, const unsigned char *pre, int prelen);
+static void ym_add_pending(YMSession *s, Proxy *px, int fd);
+static void ym_clients_json(FILE *f, int *first);
+static void ym_conns_json(FILE *f, int *first, int *count);
 static int bind_fd = -1;
 static int bind_port = 7000;
 static char token[128] = "112233";
@@ -549,6 +633,12 @@ static void status_write(void) {
             nclients++;
             for (p = controls[i].phead; p; p = p->next) npending++;
         }
+    for (i = 0; i < YM_MAX_SESS; i++)
+        if (yms[i].used) {
+            Pending *p;
+            nclients++;
+            for (p = yms[i].phead; p; p = p->next) npending++;
+        }
     for (i = 0; i < MAX_PROXIES; i++) if (proxies[i].used) nproxies++;
     for (i = 0; i < MAX_RELAYS; i++) if (relays[i].used) nrelays++;
 
@@ -566,11 +656,12 @@ static void status_write(void) {
         if (!controls[i].used || !controls[i].run_id[0]) continue;
         json_escape(controls[i].run_id, esc, sizeof(esc));
         json_escape(controls[i].peer, pesc, sizeof(pesc));
-        fprintf(f, "%s\n    {\"run_id\": \"%s\", \"peer\": \"%s\", \"connected_at\": %lld, \"proxies\": %d}",
+        fprintf(f, "%s\n    {\"run_id\": \"%s\", \"peer\": \"%s\", \"connected_at\": %lld, \"proxies\": %d, \"protocol\": \"v2\"}",
                 first ? "" : ",", esc, pesc, (long long)controls[i].login_time,
                 controls[i].nproxies);
         first = 0;
     }
+    ym_clients_json(f, &first);
     fprintf(f, "%s,\n", first ? "]" : "\n  ]");
 
     fprintf(f, "  \"proxies\": [");
@@ -581,11 +672,20 @@ static void status_write(void) {
         if (!proxies[i].used) continue;
         for (j = 0; j < MAX_RELAYS; j++)
             if (relays[j].used && relays[j].proxy == &proxies[i]) active++;
+        {
+            int k, l;
+            for (k = 0; k < YM_MAX_SESS; k++)
+                for (l = 0; l < YM_MAX_STREAMS; l++)
+                    if (yms[k].used && yms[k].st[l].used && yms[k].st[l].role == 2 &&
+                        yms[k].st[l].proxy == &proxies[i] && yms[k].st[l].ext_fd >= 0) active++;
+        }
         json_escape(proxies[i].name, esc, sizeof(esc));
-        json_escape(proxies[i].owner ? proxies[i].owner->run_id : "", resc, sizeof(resc));
-        fprintf(f, "%s\n    {\"name\": \"%s\", \"remote_port\": %d, \"run_id\": \"%s\", \"registered_at\": %lld, \"active_connections\": %d, \"total_connections\": %llu}",
+        json_escape(proxies[i].owner ? proxies[i].owner->run_id
+                    : (proxies[i].ym ? proxies[i].ym->run_id : ""), resc, sizeof(resc));
+        fprintf(f, "%s\n    {\"name\": \"%s\", \"remote_port\": %d, \"run_id\": \"%s\", \"registered_at\": %lld, \"active_connections\": %d, \"total_connections\": %llu, \"protocol\": \"%s\"}",
                 first ? "" : ",", esc, proxies[i].remote_port, resc,
-                (long long)proxies[i].reg_time, active, proxies[i].total_conns);
+                (long long)proxies[i].reg_time, active, proxies[i].total_conns,
+                proxies[i].ym ? "v1" : "v2");
         first = 0;
     }
     fprintf(f, "%s,\n", first ? "]" : "\n  ]");
@@ -598,10 +698,15 @@ static void status_write(void) {
         if (!r->used) continue;
         json_escape(r->proxy ? r->proxy->name : "", esc, sizeof(esc));
         json_escape(r->peer, pesc, sizeof(pesc));
-        fprintf(f, "%s\n    {\"proxy\": \"%s\", \"peer\": \"%s\", \"started_at\": %lld, \"duration\": %lld, \"bytes_in\": %llu, \"bytes_out\": %llu}",
+        fprintf(f, "%s\n    {\"proxy\": \"%s\", \"peer\": \"%s\", \"started_at\": %lld, \"duration\": %lld, \"bytes_in\": %llu, \"bytes_out\": %llu, \"protocol\": \"v2\"}",
                 first ? "" : ",", esc, pesc, (long long)r->start,
                 (long long)(now - r->start), r->a2b, r->b2a);
         first = 0;
+    }
+    {
+        int nymconns = 0;
+        ym_conns_json(f, &first, &nymconns);
+        nrelays += nymconns;
     }
     fprintf(f, "%s,\n", first ? "]" : "\n  ]");
 
@@ -775,8 +880,8 @@ static void handle_control_handshake(int cfd, Link *raw, const char *ch, int ch_
     get_random(sr, 32);
     b64_encode(sr, 32, srb64);
     snprintf(sh, sizeof(sh),
-             "{\"selected\":{\"crypto\":{\"algorithm\":\"aes-256-gcm\",\"serverRandom\":\"%s\"},"
-             "\"message\":{\"codecs\":[\"json\"],\"udpPacketCodecs\":[\"binary-v1\"]}}}",
+             "{\"selected\":{\"message\":{\"codec\":\"json\",\"udpPacketCodec\":\"binary-v1\"},"
+             "\"crypto\":{\"algorithm\":\"aes-256-gcm\",\"serverRandom\":\"%s\"}}}",
              srb64);
     if (frame_write(raw, FCT_SH, sh, (int)strlen(sh)) < 0) {
         logmsg("write ServerHello failed");
@@ -937,14 +1042,33 @@ static void handle_work_handshake(int cfd, const unsigned char *payload, int n) 
 static void handle_new_conn(int cfd) {
     unsigned char magic[8];
     unsigned char payload[MAX_BODY + 4];
+    unsigned char b0;
     Link raw;
     uint16_t ft;
     int n;
 
     set_blocking(cfd);
     set_timeout(cfd, 5);
-    if (read_exact(cfd, magic, V2_MAGIC_LEN) < 0 || memcmp(magic, V2_MAGIC, V2_MAGIC_LEN)) {
-        logmsg("new conn bad magic");
+    /* 首字节分流：
+     *  'F' (0x46) → frp wire protocol v2（mini-frpc）
+     *  0x16        → TLS 记录层(handshake) → v1 + yamux（Lucky / 官方 frpc 0.70 默认）
+     *  0x00        → 明文 yamux 头 → v1 + yamux（客户端关了 TLS 时） */
+    if (read_exact(cfd, &b0, 1) < 0) { close(cfd); return; }
+    if (b0 == (unsigned char)V2_MAGIC[0]) {
+        if (read_exact(cfd, magic, V2_MAGIC_LEN - 1) < 0 ||
+            memcmp(magic, V2_MAGIC + 1, V2_MAGIC_LEN - 1)) {
+            logmsg("new conn bad magic");
+            close(cfd);
+            return;
+        }
+    } else if (b0 == 0x16) {
+        ym_session_start(cfd, 1, &b0, 1);
+        return;
+    } else if (b0 == 0x00) {
+        ym_session_start(cfd, 0, &b0, 1);
+        return;
+    } else {
+        logmsg("new conn unknown first byte 0x%02x", (unsigned)b0);
         close(cfd);
         return;
     }
@@ -1119,6 +1243,7 @@ static void accept_proxy_conn(Proxy *px) {
         px->total_conns++;
         g_total_conns++;
         if (px->owner && px->owner->used) add_pending(px->owner, px, cfd);
+        else if (px->ym && px->ym->used) ym_add_pending(px->ym, px, cfd);
         else close(cfd);
         status_write();
     }
@@ -1141,10 +1266,16 @@ static void parse_config(const char *path) {
             snprintf(token, sizeof(token), "%s", p);
         } else if (!strcmp(line, "status_file")) {
             snprintf(status_file, sizeof(status_file), "%s", p);
+        } else if (!strcmp(line, "tls_cert") || !strcmp(line, "tls_cert_file")) {
+            snprintf(tls_cert_file, sizeof(tls_cert_file), "%s", p);
+        } else if (!strcmp(line, "tls_key") || !strcmp(line, "tls_key_file")) {
+            snprintf(tls_key_file, sizeof(tls_key_file), "%s", p);
         }
     }
     fclose(f);
 }
+
+#include "frp_v1.h"
 
 int main(int argc, char **argv) {
     const char *conf = "/etc/frp/frps-mini.conf";
@@ -1202,6 +1333,7 @@ int main(int argc, char **argv) {
     for (i = 0; i < MAX_CONTROLS; i++) controls[i].fd = -1;
     for (i = 0; i < MAX_PROXIES; i++) proxies[i].listen_fd = -1;
     for (i = 0; i < MAX_RELAYS; i++) relays[i].a = relays[i].b = -1;
+    ym_init();
     g_start = time(NULL);
     logmsg("mini-frps listening on 0.0.0.0:%d", bind_port);
     status_write();
@@ -1216,6 +1348,7 @@ int main(int argc, char **argv) {
         time_t now;
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
+        ym_service_all();
         FD_SET(bind_fd, &rfds);
         if (bind_fd > maxfd) maxfd = bind_fd;
         for (i = 0; i < MAX_PROXIES; i++) {
@@ -1252,6 +1385,7 @@ int main(int argc, char **argv) {
                 if (r->a > maxfd) maxfd = r->a;
             }
         }
+        ym_fill_fds(&rfds, &wfds, &maxfd);
         tv.tv_sec = 1;
         tv.tv_usec = 0;
         rv = select(maxfd + 1, &rfds, &wfds, NULL, &tv);
@@ -1331,10 +1465,12 @@ int main(int argc, char **argv) {
                 continue;
             }
         }
+        ym_service_all();
     }
     }
     for (i = 0; i < MAX_CONTROLS; i++)
         if (controls[i].used) cleanup_control(&controls[i]);
+    ym_shutdown_all();
     if (bind_fd >= 0) close(bind_fd);
     if (status_file[0]) remove(status_file);
     return 0;

@@ -201,6 +201,153 @@ static int gcm_open(const GCM256 *g,const unsigned char nonce[12],const unsigned
     return 0;
 }
 
+/* ---------------- AES-128 + CFB (frp v1 控制连接的传统加密) ---------------- */
+typedef struct { unsigned char rk[176]; } AES128;
+static void aes128_init(AES128 *a, const unsigned char key[16]) {
+    int i; unsigned char t[4], rcon = 1;
+    memcpy(a->rk, key, 16);
+    for (i = 4; i < 44; i++) {
+        memcpy(t, a->rk + (i - 1) * 4, 4);
+        if (i % 4 == 0) {
+            unsigned char x = t[0];
+            t[0] = (unsigned char)(SBOX[t[1]] ^ rcon);
+            t[1] = SBOX[t[2]]; t[2] = SBOX[t[3]]; t[3] = SBOX[x];
+            rcon = xtime(rcon);
+        }
+        a->rk[i * 4 + 0] = (unsigned char)(a->rk[(i - 4) * 4 + 0] ^ t[0]);
+        a->rk[i * 4 + 1] = (unsigned char)(a->rk[(i - 4) * 4 + 1] ^ t[1]);
+        a->rk[i * 4 + 2] = (unsigned char)(a->rk[(i - 4) * 4 + 2] ^ t[2]);
+        a->rk[i * 4 + 3] = (unsigned char)(a->rk[(i - 4) * 4 + 3] ^ t[3]);
+    }
+}
+static void aes128_enc(const AES128 *a, const unsigned char in[16], unsigned char out[16]) {
+    unsigned char s[16]; int i, r, c;
+    memcpy(s, in, 16);
+    for (i = 0; i < 16; i++) s[i] ^= a->rk[i];
+    for (r = 1; r <= 10; r++) {
+        for (i = 0; i < 16; i++) s[i] = SBOX[s[i]];
+        { unsigned char t[16];
+          for (i = 0; i < 4; i++) for (c = 0; c < 4; c++) t[c * 4 + i] = s[((i + c) % 4) * 4 + i];
+          memcpy(s, t, 16); }
+        if (r != 10) for (c = 0; c < 4; c++) {
+            unsigned char *p = s + c * 4, x = p[0], y = p[1], z = p[2], w = p[3];
+            p[0] = (unsigned char)(xtime(x) ^ (xtime(y) ^ y) ^ z ^ w);
+            p[1] = (unsigned char)(x ^ xtime(y) ^ (xtime(z) ^ z) ^ w);
+            p[2] = (unsigned char)(x ^ y ^ xtime(z) ^ (xtime(w) ^ w));
+            p[3] = (unsigned char)((xtime(x) ^ x) ^ y ^ z ^ xtime(w));
+        }
+        for (i = 0; i < 16; i++) s[i] ^= a->rk[r * 16 + i];
+    }
+    memcpy(out, s, 16);
+}
+/* AES-128-CFB（与 Go cipher.NewCFBEncrypter/Decrypter 等价，128 位分段，可跨调用连续） */
+typedef struct { AES128 aes; unsigned char ks[16]; unsigned char fb[16]; int pos; } CFB128;
+static void cfb128_init(CFB128 *c, const unsigned char key[16], const unsigned char iv[16]) {
+    aes128_init(&c->aes, key);
+    memcpy(c->fb, iv, 16);
+    c->pos = 16;
+}
+static void cfb128_encrypt(CFB128 *c, unsigned char *buf, int n) {
+    int i = 0;
+    while (i < n) {
+        if (c->pos == 16) { aes128_enc(&c->aes, c->fb, c->ks); c->pos = 0; }
+        { unsigned char ct = (unsigned char)(buf[i] ^ c->ks[c->pos]);
+          c->fb[c->pos] = ct;
+          buf[i] = ct; c->pos++; i++; }
+    }
+}
+static void cfb128_decrypt(CFB128 *c, unsigned char *buf, int n) {
+    int i = 0;
+    while (i < n) {
+        if (c->pos == 16) { aes128_enc(&c->aes, c->fb, c->ks); c->pos = 0; }
+        { unsigned char ct = buf[i];
+          buf[i] = (unsigned char)(ct ^ c->ks[c->pos]);
+          c->fb[c->pos] = ct; c->pos++; i++; }
+    }
+}
+
+/* ---------------- SHA-1 / HMAC-SHA1 / PBKDF2-SHA1 (v1 控制连接密钥派生) ---------------- */
+typedef struct { uint32_t h[5]; uint64_t total; unsigned char b[64]; int bl; } SHA1Ctx;
+static void sha1_block(SHA1Ctx *c, const unsigned char *p) {
+    uint32_t w[80], a, b, cc, d, e, f, k, tmp; int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (i = 16; i < 80; i++) { tmp = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = (tmp << 1) | (tmp >> 31); }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) { f = (b & cc) | (~b & d); k = 0x5a827999u; }
+        else if (i < 40) { f = b ^ cc ^ d; k = 0x6ed9eba1u; }
+        else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8f1bbcdcu; }
+        else { f = b ^ cc ^ d; k = 0xca62c1d6u; }
+        tmp = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+        e = d; d = cc; cc = (b << 30) | (b >> 2); b = a; a = tmp;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
+}
+static void sha1_init(SHA1Ctx *c) {
+    c->h[0] = 0x67452301u; c->h[1] = 0xefcdab89u; c->h[2] = 0x98badcfeu;
+    c->h[3] = 0x10325476u; c->h[4] = 0xc3d2e1f0u;
+    c->total = 0; c->bl = 0;
+}
+static void sha1_update(SHA1Ctx *c, const void *vp, int n) {
+    const unsigned char *p = (const unsigned char *)vp;
+    c->total += (uint64_t)n;
+    while (n > 0) {
+        int take = 64 - c->bl; if (take > n) take = n;
+        memcpy(c->b + c->bl, p, (size_t)take); c->bl += take; p += take; n -= take;
+        if (c->bl == 64) { sha1_block(c, c->b); c->bl = 0; }
+    }
+}
+static void sha1_final(SHA1Ctx *c, unsigned char out[20]) {
+    uint64_t bits = c->total * 8;
+    unsigned char pad = 0x80, z = 0, lb[8]; int i;
+    sha1_update(c, &pad, 1);
+    while (c->bl != 56) sha1_update(c, &z, 1);
+    for (i = 0; i < 8; i++) lb[i] = (unsigned char)(bits >> (8 * (7 - i)));
+    sha1_update(c, lb, 8);
+    for (i = 0; i < 5; i++) {
+        out[i * 4] = (unsigned char)(c->h[i] >> 24); out[i * 4 + 1] = (unsigned char)(c->h[i] >> 16);
+        out[i * 4 + 2] = (unsigned char)(c->h[i] >> 8); out[i * 4 + 3] = (unsigned char)c->h[i];
+    }
+}
+static void hmac_sha1(const unsigned char *key, int keylen, const unsigned char *msg, int msglen,
+                      unsigned char out[20]) {
+    unsigned char k[64], ipad[64], opad[64], inner[20]; SHA1Ctx c; int i;
+    memset(k, 0, 64);
+    if (keylen > 64) { sha1_init(&c); sha1_update(&c, key, keylen); sha1_final(&c, k); }
+    else memcpy(k, key, (size_t)keylen);
+    for (i = 0; i < 64; i++) { ipad[i] = (unsigned char)(k[i] ^ 0x36); opad[i] = (unsigned char)(k[i] ^ 0x5c); }
+    sha1_init(&c); sha1_update(&c, ipad, 64); sha1_update(&c, msg, msglen); sha1_final(&c, inner);
+    sha1_init(&c); sha1_update(&c, opad, 64); sha1_update(&c, inner, 20); sha1_final(&c, out);
+}
+static void pbkdf2_hmac_sha1(const unsigned char *pw, int pwlen, const unsigned char *salt, int saltlen,
+                             int iter, unsigned char *out, int outlen) {
+    unsigned char u[20], t[20], sbuf[128]; int done = 0, i, j; uint32_t blk = 1;
+    while (done < outlen) {
+        memcpy(sbuf, salt, (size_t)saltlen);
+        sbuf[saltlen] = (unsigned char)(blk >> 24); sbuf[saltlen + 1] = (unsigned char)(blk >> 16);
+        sbuf[saltlen + 2] = (unsigned char)(blk >> 8); sbuf[saltlen + 3] = (unsigned char)blk;
+        hmac_sha1(pw, pwlen, sbuf, saltlen + 4, u);
+        memcpy(t, u, 20);
+        for (i = 1; i < iter; i++) {
+            hmac_sha1(pw, pwlen, u, 20, u);
+            for (j = 0; j < 20; j++) t[j] ^= u[j];
+        }
+        j = outlen - done; if (j > 20) j = 20;
+        memcpy(out + done, t, (size_t)j);
+        done += j; blk++;
+    }
+}
+/* frp v1 传统控制连接密钥：PBKDF2-HMAC-SHA1(token, "frp", 64 次, 16 字节) → AES-128。
+ * 注意盐不是 golib 默认的 "crypto"：frp 0.70 在 client/service.go 与
+ * server/service.go 中都设置了 crypto.DefaultSalt = "frp"。 */
+static void frp_v1_ctrl_key(const char *tok, unsigned char out[16]) {
+    static const char salt[] = "frp";
+    pbkdf2_hmac_sha1((const unsigned char *)tok, (int)strlen(tok),
+                     (const unsigned char *)salt, 3, 64, out, 16);
+}
+
 /* ---------------- self test ---------------- */
 #ifdef FRP_CRYPTO_TEST
 #include <stdio.h>

@@ -80,8 +80,8 @@ function buildStatus(st) {
 	var clients = st.clients || [];
 	out.push(E('h4', { 'style': 'margin:14px 0 6px' }, '已连接客户端（' + clients.length + '）'));
 	if (clients.length) {
-		out.push(listTable(['run_id', '客户端地址', '登录时间', '代理数'], clients.map(function(c) {
-			return [c.run_id, c.peer || '-', fmtTime(c.connected_at), String(c.proxies || 0)];
+		out.push(listTable(['run_id', '客户端地址', '协议', '登录时间', '代理数'], clients.map(function(c) {
+			return [c.run_id, c.peer || '-', (c.protocol || 'v2'), fmtTime(c.connected_at), String(c.proxies || 0)];
 		})));
 	} else {
 		out.push(E('div', { 'style': 'color:#666;padding:4px 0' }, '暂无客户端连接'));
@@ -90,8 +90,8 @@ function buildStatus(st) {
 	var proxies = st.proxies || [];
 	out.push(E('h4', { 'style': 'margin:14px 0 6px' }, '代理通道（' + proxies.length + '）'));
 	if (proxies.length) {
-		out.push(listTable(['代理名称', '远程端口', '所属客户端 run_id', '注册时间', '当前连接', '累计连接'], proxies.map(function(p) {
-			return [p.name, String(p.remote_port), p.run_id || '-', fmtTime(p.registered_at),
+		out.push(listTable(['代理名称', '远程端口', '协议', '所属客户端 run_id', '注册时间', '当前连接', '累计连接'], proxies.map(function(p) {
+			return [p.name, String(p.remote_port), (p.protocol || 'v2'), p.run_id || '-', fmtTime(p.registered_at),
 				String(p.active_connections || 0), String(p.total_connections || 0)];
 		})));
 	} else {
@@ -101,8 +101,8 @@ function buildStatus(st) {
 	var conns = st.connections || [];
 	out.push(E('h4', { 'style': 'margin:14px 0 6px' }, '活动连接（' + conns.length + '）'));
 	if (conns.length) {
-		out.push(listTable(['代理', '外部地址', '建立时间', '持续', '入站流量', '出站流量'], conns.map(function(c) {
-			return [c.proxy || '-', c.peer || '-', fmtTime(c.started_at), fmtDuration(c.duration),
+		out.push(listTable(['代理', '协议', '外部地址', '建立时间', '持续', '入站流量', '出站流量'], conns.map(function(c) {
+			return [c.proxy || '-', (c.protocol || 'v2'), c.peer || '-', fmtTime(c.started_at), fmtDuration(c.duration),
 				fmtBytes(c.bytes_in), fmtBytes(c.bytes_out)];
 		})));
 	} else {
@@ -132,7 +132,7 @@ return view.extend({
 		}
 
 		m = new form.Map('mini-frps', _('mini-frps 服务端'),
-			_('自研极简 C 版 frp 服务端（frp wire protocol v2），仅支持 TCP 代理与 token 鉴权，兼容 mini-frpc 客户端。'));
+			_('自研极简 C 版 frp 服务端：支持 frp wire protocol v1（TLS + yamux + AES-128-CFB 控制流，兼容官方 frpc 0.70 与 Lucky 内置 frpc 默认配置）和 v2（AES-256-GCM，兼容 mini-frpc），仅支持 TCP 代理与 token 鉴权。'));
 
 		s = m.section(form.NamedSection, 'main', 'mini-frps', _('服务设置'));
 		s.addremove = false;

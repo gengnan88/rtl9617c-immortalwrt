@@ -137,6 +137,7 @@ jobs:
           test -f package/mini-frps/Makefile
           test -f package/mini-frps/src/mini-frps.c
           test -f package/mini-frps/src/frp_crypto.h
+          test -f package/mini-frps/src/frp_v1.h
           test -f package/mini-frps/files/mini-frps.init
           test -f package/mini-frps/files/mini-frps.config
           grep -q '^PKG_NAME:=mini-frps$' package/mini-frps/Makefile
@@ -202,9 +203,10 @@ jobs:
           CONFIG_PACKAGE_luci-app-frps=y
           CONFIG_PACKAGE_luci-i18n-frps-zh-cn=y
 
-          # mini-frps: self-built tiny C frp server (frp wire v2, compatible with mini-frpc)
+          # mini-frps: self-built tiny C frp server (frp wire v1 + v2, compatible with frpc 0.70 / Lucky / mini-frpc)
           CONFIG_PACKAGE_mini-frps=y
           CONFIG_PACKAGE_luci-app-mini-frps=y
+          CONFIG_PACKAGE_libmbedtls=y
           CONFIG_EOF
           make defconfig
 
@@ -228,7 +230,8 @@ jobs:
                      CONFIG_PACKAGE_luci-app-frps \
                      CONFIG_PACKAGE_luci-i18n-frps-zh-cn \
                      CONFIG_PACKAGE_mini-frps \
-                     CONFIG_PACKAGE_luci-app-mini-frps; do
+                     CONFIG_PACKAGE_luci-app-mini-frps \
+                     CONFIG_PACKAGE_libmbedtls; do
             grep -q "^${sym}=y$" .config || {
               echo "::error::$sym was dropped by defconfig" >&2; exit 1;
             }

@@ -104,12 +104,14 @@ jobs:
             echo 'CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y'
             echo 'CONFIG_PACKAGE_mini-frps=y'
             echo 'CONFIG_PACKAGE_luci-app-mini-frps=y'
+            echo 'CONFIG_PACKAGE_libmbedtls=y'
             echo 'CONFIG_USE_APK=y'
             echo '# CONFIG_SIGN_EACH_PACKAGE is not set'
           } > .config
           make defconfig
           grep -q '^CONFIG_PACKAGE_mini-frps=y$' .config || { echo "::error::mini-frps dropped by defconfig" >&2; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-mini-frps=y$' .config || { echo "::error::luci-app-mini-frps dropped by defconfig" >&2; exit 1; }
+          grep -q '^CONFIG_PACKAGE_libmbedtls=y$' .config || { echo "::error::libmbedtls dropped by defconfig" >&2; exit 1; }
           grep -q '^CONFIG_USE_APK=y$' .config || { echo "::error::CONFIG_USE_APK not enabled" >&2; exit 1; }
 
       - name: Prepare toolchain and download sources
@@ -154,6 +156,7 @@ jobs:
             echo 'CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y'
             echo 'CONFIG_PACKAGE_mini-frps=y'
             echo 'CONFIG_PACKAGE_luci-app-mini-frps=y'
+            echo 'CONFIG_PACKAGE_libmbedtls=y'
             echo '# CONFIG_USE_APK is not set'
           } > .config
           make defconfig
